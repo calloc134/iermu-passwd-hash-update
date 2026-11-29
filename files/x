@@ -5,7 +5,7 @@ umask 077
 BB=/bin/busybox
 SELF_IP='192.168.58.2'
 # PC: openssl passwd -1
-# Replace the placeholder; keep the single quotes.
+# `iermudebug`
 HASH='$1$1UHqusMc$rov6hdp0GMsF7Pr0NtiY30'
 
 d=/dev/etc-debug.$$
