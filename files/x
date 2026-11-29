@@ -1,0 +1,146 @@
+#!/bin/sh
+set -e
+umask 077
+
+BB=/bin/busybox
+SELF_IP='192.168.58.2'
+# PC: openssl passwd -1
+# Replace the placeholder; keep the single quotes.
+HASH='$1$1UHqusMc$rov6hdp0GMsF7Pr0NtiY30'
+
+d=/dev/etc-debug.$$
+stage=initialization
+created=0
+mounted=0
+success=0
+
+notify() {
+    echo "[DEBUG] $1"
+    wget -q -O /dev/null "http://${SELF_IP}:8080/$1" \
+        >/dev/null 2>&1 || :
+    return 0
+}
+
+on_exit() {
+    rc=$?
+    trap - 0
+    if [ "$success" = 0 ]; then
+        if [ "$mounted" = 1 ]; then
+            if umount /etc/passwd; then
+                mounted=0
+                notify rollback_success
+            else
+                notify rollback_failed
+            fi
+        fi
+        if [ "$created" = 1 ] && [ "$mounted" = 0 ]; then
+            rm -r "$d" || :
+        fi
+        notify "failed_${stage}"
+        notify "exit_code_${rc}"
+    fi
+    exit "$rc"
+}
+trap on_exit 0
+
+notify script_started
+
+stage=hash_validation
+notify checking_hash
+if ! "$BB" awk -v h="$HASH" 'BEGIN {
+    n=split(h,a,"[$]")
+    exit !(n==4 && a[1]=="" && a[2]=="1" &&
+           length(a[3])>=1 && length(a[3])<=8 &&
+           a[3]!~/[^.\/0-9A-Za-z]/ &&
+           length(a[4])==22 && a[4]!~/[^.\/0-9A-Za-z]/)
+}'; then
+    notify hash_format_invalid
+    exit 1
+fi
+notify hash_valid
+
+stage=tmpfs_check
+notify checking_tmpfs
+"$BB" awk '$2=="/dev" && $3=="tmpfs" && $4~/^rw(,|$)/ {ok=1}
+    END {exit !ok}' /proc/mounts
+notify tmpfs_verified
+
+stage=mount_check
+notify checking_existing_mount
+existing=$("$BB" awk '$2=="/etc" || $2=="/etc/passwd" {n++}
+    END {print n+0}' /proc/mounts)
+if [ "$existing" != 0 ]; then
+    notify existing_mount_detected
+    exit 1
+fi
+notify mount_check_passed
+
+stage=directory_creation
+notify creating_directory
+mkdir "$d"
+created=1
+notify directory_created
+
+stage=passwd_generation
+notify generating_passwd
+# Directory remains 0700; file is created with mode 0644.
+# The subshell confines umask 022 to this file creation.
+(
+    umask 022
+    "$BB" awk -F: -v h="$HASH" '
+    BEGIN {OFS=":"}
+    $1=="root" {
+        count++
+        if (NF!=7 || $3!=0 || $4!=0 ||
+            $7!="/bin/sh" || $2!~/^[$]1[$]/) {
+            invalid=1
+            exit 1
+        }
+        $2=h
+    }
+    {print}
+    END {if (invalid || count!=1) exit 1}
+    ' /etc/passwd > "$d/passwd"
+)
+notify awk_generation_success
+notify passwd_generated
+
+verify_passwd() {
+    "$BB" awk -F: -v h="$HASH" '
+        $1=="root" {
+            count++
+            if (NF==7 && $2==h && $3==0 &&
+                $4==0 && $7=="/bin/sh") valid++
+        }
+        END {exit !(count==1 && valid==1)}
+    ' "$1"
+}
+
+stage=generated_passwd_verification
+notify verifying_generated_passwd
+verify_passwd "$d/passwd"
+notify generated_passwd_verified
+
+stage=bind_mount
+notify starting_bind_mount
+mount -o bind "$d/passwd" /etc/passwd
+mounted=1
+notify bind_mount_success
+
+stage=mount_verification
+notify verifying_mount
+"$BB" awk '$2=="/etc/passwd" {n++}
+    END {exit !(n==1)}' /proc/mounts
+notify mount_verified
+
+stage=password_verification
+notify verifying_password
+verify_passwd /etc/passwd
+success=1
+unset HASH
+notify passwd_success
+
+echo "[SUCCESS] Password hash updated"
+echo "[INFO] Backing file: $d/passwd"
+echo "[INFO] Login authentication has not been tested"
+exit 0
